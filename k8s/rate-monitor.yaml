@@ -1,0 +1,101 @@
+# Assumes Redis and Postgres already exist (managed services) and that a Secret
+# named rate-monitor-secrets holds REDIS_URL and DATABASE_URL:
+#   kubectl create secret generic rate-monitor-secrets \
+#     --from-literal=REDIS_URL=... --from-literal=DATABASE_URL=...
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rate-monitor-config
+data:
+  SOURCES: "reference,binance_p2p"
+  FETCH_INTERVAL_SECONDS: "30"
+  FRESHNESS_SECONDS: "86400"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rate-monitor-fetcher
+spec:
+  replicas: 1 # one fetcher: two would publish every price twice
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: rate-monitor, component: fetcher }
+  template:
+    metadata:
+      labels: { app: rate-monitor, component: fetcher }
+    spec:
+      containers:
+        - name: fetcher
+          image: ghcr.io/matthieumuchu/ugx-rate-monitor:latest
+          command: ["python", "-m", "ratemonitor.fetcher"]
+          envFrom:
+            - configMapRef: { name: rate-monitor-config }
+            - secretRef: { name: rate-monitor-secrets }
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { memory: 192Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rate-monitor-consumer
+spec:
+  replicas: 2 # safe to scale: the consumer group shares the work, writes are idempotent
+  selector:
+    matchLabels: { app: rate-monitor, component: consumer }
+  template:
+    metadata:
+      labels: { app: rate-monitor, component: consumer }
+    spec:
+      containers:
+        - name: consumer
+          image: ghcr.io/matthieumuchu/ugx-rate-monitor:latest
+          command: ["python", "-m", "ratemonitor.consumer"]
+          envFrom:
+            - configMapRef: { name: rate-monitor-config }
+            - secretRef: { name: rate-monitor-secrets }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 256Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rate-monitor-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: rate-monitor, component: api }
+  template:
+    metadata:
+      labels: { app: rate-monitor, component: api }
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/matthieumuchu/ugx-rate-monitor:latest
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef: { name: rate-monitor-config }
+            - secretRef: { name: rate-monitor-secrets }
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rate-monitor-api
+spec:
+  selector: { app: rate-monitor, component: api }
+  ports:
+    - port: 80
+      targetPort: 8000

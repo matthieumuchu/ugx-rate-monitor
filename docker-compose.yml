@@ -1,0 +1,54 @@
+# docker compose up --build   -> API on http://localhost:8000/docs
+x-app: &app
+  build: .
+  environment: &env
+    REDIS_URL: redis://redis:6379/0
+    DATABASE_URL: postgresql+asyncpg://rates:rates@postgres:5432/rates
+    SOURCES: ${SOURCES:-demo}
+    FETCH_INTERVAL_SECONDS: ${FETCH_INTERVAL_SECONDS:-30}
+    FRESHNESS_SECONDS: ${FRESHNESS_SECONDS:-86400}
+  depends_on:
+    redis:
+      condition: service_healthy
+    postgres:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rates
+      POSTGRES_PASSWORD: rates
+      POSTGRES_DB: rates
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rates -d rates"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  fetcher:
+    <<: *app
+    command: ["python", "-m", "ratemonitor.fetcher"]
+
+  consumer:
+    <<: *app
+    command: ["python", "-m", "ratemonitor.consumer"]
+
+  api:
+    <<: *app
+    ports: ["8000:8000"]
+
+volumes:
+  pgdata:
